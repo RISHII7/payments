@@ -9,11 +9,12 @@ import (
 	"github.com/RISHII7/payments/internal/wallet"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// newStore connects to the database in WALLET_TEST_DATABASE_URL. Without it the
+// newPool connects to the database in WALLET_TEST_DATABASE_URL. Without it the
 // test is skipped, so go test ./... still passes on a machine without Docker.
-func newStore(t *testing.T) *wallet.Store {
+func newPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("WALLET_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -24,13 +25,22 @@ func newStore(t *testing.T) *wallet.Store {
 		t.Fatalf("connect: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	return wallet.NewStore(pool)
+	return pool
 }
 
-// newAccount opens a fresh USD account, so every test works on its own data.
+// newStore returns a Store on the test database.
+func newStore(t *testing.T) *wallet.Store {
+	t.Helper()
+	return wallet.NewStore(newPool(t))
+}
+
+// newAccount opens a USD wallet for a new owner, so every test has its own data.
 func newAccount(t *testing.T, s *wallet.Store, name string, side wallet.Direction) uuid.UUID {
 	t.Helper()
+	owner := uuid.New()
 	acc, err := s.CreateAccount(t.Context(), wallet.NewAccount{
+		Kind:          wallet.KindWallet,
+		OwnerID:       &owner,
 		Name:          name,
 		Currency:      "USD",
 		NormalBalance: side,
