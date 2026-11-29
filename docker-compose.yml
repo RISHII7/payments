@@ -16,13 +16,13 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-  
+
   redis:
     image: redis:8-alpine
     container_name: payments-redis
     ports:
       - "6379:6379"
-  
+
   nats:
     image: nats:2.11-alpine
     container_name: payments-nats
