@@ -6,7 +6,7 @@ bin/
 *.dll
 *.so
 *.dylib
-
+secrets/
 # Test artifacts
 *.test
 *.out
