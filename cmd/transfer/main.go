@@ -19,10 +19,12 @@ import (
 	"github.com/RISHII7/payments/internal/platform/natsx"
 	"github.com/RISHII7/payments/internal/platform/outbox"
 	"github.com/RISHII7/payments/internal/platform/postgres"
+	"github.com/RISHII7/payments/internal/platform/telemetry"
 	"github.com/RISHII7/payments/internal/transfer"
 	"github.com/RISHII7/payments/internal/transfer/transferevents"
 	"github.com/RISHII7/payments/internal/wallet/walletclient"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // version is stamped at build time: go build -ldflags "-X main.version=v1.2.3".
@@ -45,12 +47,21 @@ func main() {
 	slog.SetDefault(logger)
 	logger.Info("starting", "env", cfg.Env, "log_level", cfg.LogLevel.String())
 
+	// Traces go to the collector in OTEL_EXPORTER_OTLP_ENDPOINT, if there is one.
+	stopTracing, err := telemetry.Setup(context.Background(),
+		telemetry.Options{Service: "transfer", Version: version, Env: cfg.Env})
+	if err != nil {
+		logger.Error("telemetry", "err", err)
+		os.Exit(1)
+	}
+
 	pool, err := postgres.NewPool(context.Background(), cfg.DatabaseURL, int32(cfg.DBMaxConns))
 	if err != nil {
 		logger.Error("connect to postgres", "err", err)
 		os.Exit(1)
 	}
 	logger.Info("connected to postgres", "max_conns", pool.Config().MaxConns)
+	outbox.RegisterMetrics(pool)
 
 	// NATS, for events. Like Postgres, it must be there when we start.
 	nc, err := natsx.Connect(cfg.NATSURL, "transfer", logger)
@@ -102,18 +113,21 @@ func main() {
 		}
 		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ready"})
 	})
+	// For Prometheus, which scrapes it every few seconds. The gateway never routes it.
+	mux.Handle("GET /metrics", promhttp.Handler())
 
 	// The transfer API, where every route needs an access token. A new
 	// transfer wakes the orchestrator up.
 	api := http.NewServeMux()
 	transfer.NewHandler(store, orchestrator.Wake).Register(api)
 	api.HandleFunc("/", httpx.NotFound)
-	mux.Handle("/v1/", verifier.Require(api))
+	mux.Handle("/v1/", verifier.Require(httpx.Routes(api)))
 	mux.HandleFunc("/", httpx.NotFound)
 
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
-		Handler: httpx.Chain(mux,
+		Handler: httpx.Chain(httpx.Routes(mux),
+			httpx.Observe(),
 			httpx.RequestID,
 			httpx.AccessLog(logger),
 			httpx.Recover(logger),
@@ -163,4 +177,8 @@ func main() {
 	nc.Close()
 	pool.Close()
 	logger.Info("wallet client, nats and database pool closed")
+	// Last, the spans still waiting in the batch, from everything that stopped.
+	if err := stopTracing(shutdownCtx); err != nil {
+		logger.Error("flush traces", "err", err)
+	}
 }
