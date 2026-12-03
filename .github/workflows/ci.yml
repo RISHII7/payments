@@ -78,12 +78,15 @@ jobs:
                   registry: ghcr.io
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
+            - name: Lowercase repository name for OCI image tag
+              id: repo
+              run: echo "name=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
             - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
               with:
                   build-args: |
                       SERVICE=${{ matrix.service }}
                       VERSION=${{ github.sha }}
-                  tags: ghcr.io/${{ github.repository }}/${{ matrix.service }}:${{ github.sha }}
+                  tags: ghcr.io/${{ steps.repo.outputs.name }}/${{ matrix.service }}:${{ github.sha }}
                   push: ${{ github.ref == 'refs/heads/main' }}
                   cache-from: type=gha,scope=${{ matrix.service }}
                   cache-to: type=gha,mode=max,scope=${{ matrix.service }}
