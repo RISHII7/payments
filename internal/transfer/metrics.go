@@ -1,0 +1,37 @@
+package transfer
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"go.opentelemetry.io/otel"
+)
+
+var tracer = otel.Tracer("github.com/RISHII7/payments/internal/transfer")
+
+var (
+	transfersFinished = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "transfers_finished_total",
+		Help: "Transfers that reached a final state: completed, failed or reversed.",
+	}, []string{"state"})
+	stepRetries = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "transfer_step_retries_total",
+		Help: "Saga steps that failed, and will be tried again, by step.",
+	}, []string{"step"})
+)
+
+// Every series starts at zero, so increase() sees the first transfer too.
+func init() {
+	for _, s := range []State{Completed, Failed, Reversed} {
+		transfersFinished.WithLabelValues(string(s))
+	}
+	for _, step := range saga {
+		stepRetries.WithLabelValues(step.name)
+	}
+}
+
+// finished counts t, if its saga is over.
+func finished(t Transfer) {
+	if t.State.Final() {
+		transfersFinished.WithLabelValues(string(t.State)).Inc()
+	}
+}
