@@ -13,6 +13,7 @@ import (
 	"github.com/RISHII7/payments/internal/platform/httpx"
 	"github.com/RISHII7/payments/internal/wallet/walletclient"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // Config is what the gateway needs: services, token checks and limits.
@@ -48,9 +49,6 @@ func New(cfg Config) http.Handler {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ok"})
-	})
 
 	auth := newProxy(cfg.AuthURL)
 	mux.Handle("POST /v1/auth/register", public(authTimeout, auth))
@@ -70,7 +68,11 @@ func New(cfg Config) http.Handler {
 	mux.Handle("GET /v1/transfers/{id}", private(transferTimeout, transfers))
 	mux.HandleFunc("/", httpx.NotFound)
 
-	return httpx.Chain(mux,
+	// Observe goes first. We face the internet, so a client's trace context
+	// is only linked, never continued: nobody outside decides what we sample.
+	edge := otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true })
+	return httpx.Chain(httpx.Routes(mux),
+		httpx.Observe(edge),
 		httpx.RequestID,
 		httpx.AccessLog(cfg.Logger),
 		httpx.Recover(cfg.Logger),
