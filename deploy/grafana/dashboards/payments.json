@@ -124,17 +124,50 @@
             ]
         },
         {
-            "title": "Notification dead letters",
+            "title": "Dead letters",
             "type": "stat",
             "gridPos": {
                 "x": 18,
                 "y": 9,
-                "w": 6,
+                "w": 3,
                 "h": 8
             },
             "targets": [
                 {
                     "expr": "sum(notification_dead_letters_total)"
+                }
+            ]
+        },
+        {
+            "title": "Discrepancies",
+            "type": "stat",
+            "gridPos": {
+                "x": 21,
+                "y": 9,
+                "w": 3,
+                "h": 8
+            },
+            "fieldConfig": {
+                "defaults": {
+                    "thresholds": {
+                        "mode": "absolute",
+                        "steps": [
+                            {
+                                "color": "green",
+                                "value": null
+                            },
+                            {
+                                "color": "red",
+                                "value": 1
+                            }
+                        ]
+                    }
+                }
+            },
+            "targets": [
+                {
+                    "expr": "max(reconciliation_discrepancies)",
+                    "instant": true
                 }
             ]
         }
