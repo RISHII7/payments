@@ -1,7 +1,7 @@
 #!/bin/sh
 # Steady traffic through the gateway, until Ctrl+C, so the dashboards have
 # something to show: a new user checks their balance twice a second, just
-# under the gateway's limit. Episode 15 load-tests properly, with k6.
+# under the gateway's limit. For full throughput load testing, use k6 (`make loadtest`).
 set -eu
 api=http://localhost:8080
 user="{\"email\": \"load-$(date +%s)@example.com\", \"password\": \"a load test password\"}"

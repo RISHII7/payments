@@ -129,7 +129,7 @@ func TestConvertRefuses(t *testing.T) {
 }
 
 // A conversion in two entries, dollars out and euros in, balances in no
-// currency at all. Our trigger from episode 2 refuses it.
+// currency at all. Our double-entry trigger refuses it.
 func TestTwoEntryConversionIsUnbalanced(t *testing.T) {
 	t.Parallel()
 	s := newStore(t)
