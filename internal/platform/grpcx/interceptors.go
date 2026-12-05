@@ -10,6 +10,8 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -20,16 +22,29 @@ const requestIDKey = "x-request-id"
 
 // NewServer returns a gRPC server with our interceptors, outermost first:
 // request IDs, logging, panic recovery, error mapping, and then the service's
-// own, like authentication.
-func NewServer(logger *slog.Logger, interceptors ...grpc.UnaryServerInterceptor) *grpc.Server {
+// own, like authentication. creds secure its connections: mTLS, or in tests,
+// insecure.NewCredentials().
+func NewServer(
+	logger *slog.Logger, creds credentials.TransportCredentials,
+	interceptors ...grpc.UnaryServerInterceptor,
+) *grpc.Server {
 	chain := append([]grpc.UnaryServerInterceptor{
 		RequestID, Log(logger), Recover(logger), Errors,
 	}, interceptors...)
 	// The stats handler traces every RPC, and runs before any interceptor, so
 	// they all see the span.
 	return grpc.NewServer(
+		grpc.Creds(creds),
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 		grpc.ChainUnaryInterceptor(chain...),
+		// A client keeps its connections for as long as it can, and nothing
+		// makes it look for new servers until one closes. Closing each after
+		// thirty seconds or so gets new replicas their share of calls, and
+		// the grace lets calls in flight finish.
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			MaxConnectionAge:      30 * time.Second,
+			MaxConnectionAgeGrace: 10 * time.Second,
+		}),
 	)
 }
 

@@ -57,7 +57,19 @@ loadtest:
 		-e BASE_URL=http://host.docker.internal:8080 \
 		grafana/k6:2.4.0 run /loadtest/transfers.js
 
-.PHONY: run-wallet run-auth run-transfer run-notification dead-letters replay-dead-letters run-gateway keys
+# The whole system, from images, set up for a load test: k6 signs up fifty
+# users from one address, and each sends far more than the five transfers in
+# ten minutes that our velocity limit allows.
+.PHONY: loadtest-up sagas
+loadtest-up:
+	@GATEWAY_IP_LIMIT=1000 TRANSFER_RISK_MAX_COUNT=1000 docker compose --profile app up -d --build --wait
+
+# How long the last load test's sagas took: what people waiting for their
+# money feel, after the 202.
+sagas:
+	@docker compose exec -T postgres psql -U payments -d transfer < loadtest/sagas.sql
+
+.PHONY: run-wallet run-auth run-transfer run-notification dead-letters replay-dead-letters run-gateway keys reconciliation
 
 # Run the wallet service against the local database, stamped with a git version.
 # Extra flags for a service go in ARGS: make run-wallet ARGS=-migrate
@@ -99,6 +111,21 @@ replay-dead-letters:
 	@go build -ldflags "-X main.version=$(VERSION)" -o bin/notification ./cmd/notification
 	@NOTIFICATION_DATABASE_URL="$(NOTIFICATION_DB_URL)" ./bin/notification -replay-dead-letters
 
+# What the last reconciliation found: nothing at all, or exactly what's off.
+reconciliation:
+	@docker compose exec -T postgres psql -U payments -d wallet -c \
+		"SELECT d.* FROM job_runs, jsonb_to_recordset(summary->'discrepancies') \
+		AS d(\"check\" text, ref text, currency text, expected bigint, actual bigint) \
+		WHERE id = (SELECT max(id) FROM job_runs WHERE job = 'reconcile' AND status = 'succeeded')"
+
+# The slowest queries on average, in every database, since Postgres started:
+# SELECT pg_stat_statements_reset() starts the count again.
+.PHONY: slow-queries
+slow-queries:
+	@docker compose exec -T postgres psql -U payments -c "SELECT calls, round(mean_exec_time) AS mean_ms, \
+		left(regexp_replace(query, '\s+', ' ', 'g'), 80) AS query FROM pg_stat_statements \
+		ORDER BY mean_exec_time DESC LIMIT 8"
+
 # The public API on port 8080, in front of the others.
 run-gateway:
 	@go build -ldflags "-X main.version=$(VERSION)" -o bin/gateway ./cmd/gateway
@@ -120,3 +147,51 @@ keys:
 	@umask 077 && openssl genpkey -algorithm ed25519 -out secrets/auth_ed25519.pem
 	@openssl pkey -in secrets/auth_ed25519.pem -pubout -out secrets/auth_ed25519.pub.pem
 	@ls -l secrets
+
+# Certificates for mTLS between our services, from a new development CA: a
+# directory each, in secrets/tls, for a week. To renew them, run it again,
+# and restart the services.
+.PHONY: certs
+certs:
+	@go run ./cmd/devca -dir secrets/tls gateway wallet auth transfer notification ops
+
+# Kubernetes, on this machine. Create, then apply: the same line creates an
+# object the first time, and updates it every time after.
+KUBE_APPLY := --dry-run=client -o yaml | kubectl apply -f -
+
+# The cluster's Secrets, from files in secrets/ and the development passwords
+# in deploy/postgres: never in git, never in the chart.
+.PHONY: k8s-secrets
+k8s-secrets:
+	@kubectl create secret generic postgres --from-literal=password=payments $(KUBE_APPLY)
+	@kubectl create secret generic auth-private-key \
+		--from-file=private.pem=secrets/auth_ed25519.pem $(KUBE_APPLY)
+	@kubectl create secret generic auth-public-key \
+		--from-file=public.pem=secrets/auth_ed25519.pub.pem $(KUBE_APPLY)
+	@for s in gateway wallet auth transfer notification; do \
+		kubectl create secret generic $$s-tls --from-file=secrets/tls/$$s $(KUBE_APPLY); \
+	done
+	@for s in wallet auth transfer notification webhook; do \
+		kubectl create secret generic $$s-db \
+			--from-literal=url=postgres://$${s}_app:$${s}_app@postgres:5432/$$s?sslmode=disable \
+			--from-literal=owner-url=postgres://$${s}_owner:$${s}_owner@postgres:5432/$$s?sslmode=disable \
+			$(KUBE_APPLY); \
+	done
+
+# An image's tag says what's in it: never latest. kind loads our images
+# straight into its nodes, so there's no registry to push them to.
+TAG ?= $(shell git describe --always --dirty)
+SERVICES := gateway wallet auth transfer notification webhook
+
+.PHONY: images deploy
+images:
+	@for s in $(SERVICES); do \
+		docker build -q --build-arg SERVICE=$$s --build-arg VERSION=$(TAG) -t payments/$$s:$(TAG) . \
+			|| exit 1; \
+	done
+	@kind load docker-image --name payments $(SERVICES:%=payments/%:$(TAG))
+
+# Our chart, at TAG: installed the first time, upgraded every time after.
+deploy:
+	@helm upgrade --install payments deploy/helm/payments \
+		-f deploy/helm/payments/values-kind.yaml --set image.tag=$(TAG) --wait --timeout 5m

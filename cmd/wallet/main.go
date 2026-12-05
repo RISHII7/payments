@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,11 +20,14 @@ import (
 	"github.com/RISHII7/payments/internal/fx"
 	"github.com/RISHII7/payments/internal/platform/authn"
 	"github.com/RISHII7/payments/internal/platform/config"
+	"github.com/RISHII7/payments/internal/platform/debug"
 	"github.com/RISHII7/payments/internal/platform/grpcx"
 	"github.com/RISHII7/payments/internal/platform/health"
 	"github.com/RISHII7/payments/internal/platform/httpx"
 	"github.com/RISHII7/payments/internal/platform/idempotency"
+	"github.com/RISHII7/payments/internal/platform/jobs"
 	"github.com/RISHII7/payments/internal/platform/logging"
+	"github.com/RISHII7/payments/internal/platform/mtls"
 	"github.com/RISHII7/payments/internal/platform/natsx"
 	"github.com/RISHII7/payments/internal/platform/outbox"
 	"github.com/RISHII7/payments/internal/platform/postgres"
@@ -33,6 +37,7 @@ import (
 	"github.com/RISHII7/payments/internal/wallet/walletevents"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"google.golang.org/grpc/credentials"
 	grpchealth "google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
@@ -96,6 +101,16 @@ func main() {
 	}
 	logger.Info("connected to postgres", "max_conns", pool.Config().MaxConns)
 	outbox.RegisterMetrics(pool)
+	postgres.RegisterMetrics("main", pool)
+	// Reports get a pool of their own, a bulkhead: at the end of the month,
+	// finance can't take the connections that payments need.
+	reports, err := postgres.NewPool(context.Background(), cfg.DatabaseURL, int32(cfg.DBReportConns))
+	if err != nil {
+		logger.Error("connect to postgres", "err", err)
+		os.Exit(1)
+	}
+	postgres.RegisterMetrics("reports", reports)
+	wallet.RegisterMetrics(pool)
 
 	// Redis is only a cache in front of Postgres. If it's down, we start
 	// anyway, without the cache, and use it as soon as it's back.
@@ -136,6 +151,12 @@ func main() {
 		os.Exit(1)
 	}
 	verifier := authn.NewVerifier(pub)
+	// Our certificate, and our CA's: for mTLS with our other services.
+	certs, err := mtls.Load(cfg.TLSDir)
+	if err != nil {
+		logger.Error("load certificates", "err", err)
+		os.Exit(1)
+	}
 
 	// The wallet is ready when its database is. NATS isn't checked: while it's
 	// down, events wait in the outbox, and payments carry on.
@@ -149,19 +170,28 @@ func main() {
 	// for everything else.
 	// Rates for currency conversion: built into the binary, for development.
 	// In production, a Provider that asks a bank, or a market data feed.
-	rates, err := fx.DevRates()
+	rates, err := fx.DevRates(cfg.Env)
 	if err != nil {
 		logger.Error("fx rates", "err", err)
 		os.Exit(1)
 	}
-	svc := wallet.NewService(wallet.NewStore(pool)).WithFX(wallet.FX{
+	store := wallet.NewStore(pool).ReportsOn(reports)
+	svc := wallet.NewService(store).WithFX(wallet.FX{
 		Rates: rates, QuoteTTL: cfg.FXQuoteTTL, FeeBps: int64(cfg.FXFeeBps),
 	})
 	keys := idempotency.NewStore(pool, rdb)
+	handler := wallet.NewHandler(svc, keys)
 	api := http.NewServeMux()
-	wallet.NewHandler(svc, keys).Register(api)
+	handler.Register(api)
 	api.HandleFunc("/", httpx.NotFound)
 	mux.Handle("/v1/", verifier.Require(httpx.Routes(api)))
+	// Reports for finance, over mTLS: only our back office's tools may fetch them.
+	internal := http.NewServeMux()
+	handler.RegisterInternal(internal)
+	internal.HandleFunc("/", httpx.NotFound)
+	mux.Handle("/internal/", mtls.Allow("ops")(httpx.Routes(internal)))
+	// Go's profiler, for our ops tools: over mTLS, on the internal port.
+	mux.Handle("/internal/debug/", mtls.Allow("ops")(debug.Handler()))
 	mux.HandleFunc("/", httpx.NotFound)
 
 	// The same service, over gRPC, for our other services. Every RPC needs an
@@ -171,7 +201,15 @@ func main() {
 		healthpb.Health_ServiceDesc.ServiceName,
 		walletv1.HoldService_ServiceDesc.ServiceName,
 	}
-	grpcSrv := grpcx.NewServer(logger, verifier.UnaryInterceptor(noToken...))
+	grpcSrv := grpcx.NewServer(logger, credentials.NewTLS(certs.Server()),
+		// Who may call what, by their certificates. The gateway calls the
+		// wallet API for its users, and only sagas may hold money.
+		mtls.Authorize(map[string][]string{
+			walletv1.WalletService_ServiceDesc.ServiceName: {"gateway"},
+			walletv1.HoldService_ServiceDesc.ServiceName:   {"transfer"},
+			healthpb.Health_ServiceDesc.ServiceName:        {"gateway", "transfer"},
+		}),
+		verifier.UnaryInterceptor(noToken...))
 	walletv1.RegisterWalletServiceServer(grpcSrv, wallet.NewGRPCServer(svc, keys))
 	walletv1.RegisterHoldServiceServer(grpcSrv, wallet.NewHoldServer(svc))
 	healthSrv := grpchealth.NewServer()
@@ -200,6 +238,19 @@ func main() {
 	// Forget expired idempotency keys, once an hour.
 	go keys.Cleanup(ctx, time.Hour)
 
+	// Scheduled jobs: every replica campaigns, and only the leader runs them.
+	// They stop the moment we're asked to, so another replica takes over while
+	// we drain.
+	runner := jobs.NewRunner(pool, logger, jobs.Job{
+		Name:  "reconcile",
+		Every: cfg.ReconcileEvery,
+		At:    cfg.ReconcileAt,
+		Run:   wallet.ReconcileJob(store, logger),
+	})
+	elector := jobs.NewElector(cfg.DatabaseURL, "wallet-jobs", logger)
+	var leader sync.WaitGroup
+	leader.Go(func() { elector.Run(ctx, runner.Run) })
+
 	// The outbox relay publishes our events. It has a context of its own, so
 	// it keeps publishing while the servers drain, and stops after them.
 	relayCtx, stopRelay := context.WithCancel(context.Background())
@@ -210,6 +261,19 @@ func main() {
 		logger.Info("wallet service listening", "addr", srv.Addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server failed", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	// The internal port: the same routes, over mTLS. Only what comes in
+	// through it gets past mtls.Allow.
+	go func() {
+		lis, err := tls.Listen("tcp", cfg.InternalAddr, certs.Server())
+		if err == nil {
+			err = srv.Serve(lis)
+		}
+		if !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("internal server failed", "err", err)
 			os.Exit(1)
 		}
 	}()
@@ -249,11 +313,13 @@ func main() {
 	// out on the next start: at least once.
 	stopRelay()
 	relay.Wait()
-	logger.Info("outbox relay stopped")
+	leader.Wait()
+	logger.Info("outbox relay and jobs stopped")
 
 	// Close the connections last: requests that were still finishing needed them.
 	nc.Close()
 	pool.Close()
+	reports.Close()
 	rdb.Close()
 	logger.Info("nats, database pool and redis client closed")
 	// Last, the spans still waiting in the batch, from everything that stopped.

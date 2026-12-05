@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,12 +16,15 @@ import (
 	"github.com/RISHII7/payments/internal/gateway"
 	"github.com/RISHII7/payments/internal/platform/authn"
 	"github.com/RISHII7/payments/internal/platform/config"
+	"github.com/RISHII7/payments/internal/platform/debug"
 	"github.com/RISHII7/payments/internal/platform/health"
 	"github.com/RISHII7/payments/internal/platform/logging"
+	"github.com/RISHII7/payments/internal/platform/mtls"
 	"github.com/RISHII7/payments/internal/platform/redis"
 	"github.com/RISHII7/payments/internal/platform/telemetry"
 	"github.com/RISHII7/payments/internal/wallet/walletclient"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"google.golang.org/grpc/credentials"
 )
 
 // version is stamped at build time: go build -ldflags "-X main.version=v1.2.3".
@@ -71,8 +75,15 @@ func main() {
 		logger.Error("connect to redis", "err", err)
 		os.Exit(1)
 	}
-	// One client for the whole process: every request shares its connection.
-	wallet, err := walletclient.New(cfg.WalletAddr, 5*time.Second)
+	// One client for the whole process: every request shares its connection,
+	// over mTLS. The wallet knows us by our certificate.
+	certs, err := mtls.Load(cfg.TLSDir)
+	if err != nil {
+		logger.Error("load certificates", "err", err)
+		os.Exit(1)
+	}
+	creds := credentials.NewTLS(certs.Client("wallet"))
+	wallet, err := walletclient.New(cfg.WalletAddr, creds, 5*time.Second)
 	if err != nil {
 		logger.Error("wallet client", "err", err)
 		os.Exit(1)
@@ -111,11 +122,24 @@ func main() {
 	probes := health.New(logger, nil)
 	ops := http.NewServeMux()
 	ops.Handle("GET /metrics", promhttp.Handler())
+	ops.Handle("/internal/debug/", mtls.Allow("ops")(debug.Handler()))
 	probes.Register(ops)
 	metrics := &http.Server{Addr: cfg.MetricsAddr, Handler: ops, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := metrics.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("metrics server failed", "err", err)
+			os.Exit(1)
+		}
+	}()
+	// The same mux over mTLS, on the internal port: the only way to the
+	// profiler, which mtls.Allow keeps for our ops tools.
+	go func() {
+		lis, err := tls.Listen("tcp", cfg.InternalAddr, certs.Server())
+		if err == nil {
+			err = metrics.Serve(lis)
+		}
+		if !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("internal server failed", "err", err)
 			os.Exit(1)
 		}
 	}()
