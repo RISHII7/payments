@@ -2,19 +2,19 @@
 #   docker compose --profile app up -d --build --wait
 # Plain docker compose up still starts only the infrastructure.
 x-service: &service
-  profiles: [ app ]
+  profiles: [app]
   restart: unless-stopped
   # Our binaries write nothing to disk, and need no Linux capabilities.
   read_only: true
-  cap_drop: [ ALL ]
-  security_opt: [ no-new-privileges:true ]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
 
 # A service's migrations: its own image, with -migrate, once, before it starts.
 x-migrate: &migrate
-  profiles: [ app ]
-  command: [ "-migrate" ]
+  profiles: [app]
+  command: ["-migrate"]
   depends_on:
-    postgres: { condition: service_healthy }
+    postgres: {condition: service_healthy}
 
 # What every service gets: JSON logs, like production, and traces to Jaeger.
 # APP_ENV stays development, to keep every trace: production keeps one in ten.
@@ -27,6 +27,9 @@ services:
   postgres:
     image: postgres:17-alpine
     container_name: payments-postgres
+    # pg_stat_statements keeps statistics on every query: how often it ran,
+    # and how long it took. It has to be loaded when Postgres starts.
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
     environment:
       POSTGRES_USER: payments
       POSTGRES_PASSWORD: payments
@@ -39,7 +42,7 @@ services:
     healthcheck:
       # Over TCP: while its init scripts run, Postgres only listens on its
       # socket, so a check through the socket says ready too early.
-      test: [ "CMD-SHELL", "pg_isready -U payments -h 127.0.0.1" ]
+      test: ["CMD-SHELL", "pg_isready -U payments -h 127.0.0.1"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -53,13 +56,13 @@ services:
   nats:
     image: nats:2.11-alpine
     container_name: payments-nats
-    command: [ "-js", "-m", "8222" ]
+    command: ["-js", "-m", "8222"]
     ports:
       - "4222:4222"
       - "8222:8222"
     # Busybox's wget is in the image: healthy once JetStream is up.
     healthcheck:
-      test: [ "CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz?js-enabled-only=true" ]
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz?js-enabled-only=true"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -113,7 +116,7 @@ services:
 
   wallet:
     <<: *service
-    build: { context: ., args: { SERVICE: wallet, VERSION: "${VERSION:-dev}" } }
+    build: {context: ., args: {SERVICE: wallet, VERSION: "${VERSION:-dev}"}}
     image: payments/wallet
     environment: &wallet-env
       <<: *env
@@ -124,11 +127,11 @@ services:
       # Every fifteen seconds here, to watch it work. By default: daily, at 02:00 UTC.
       WALLET_RECONCILE_EVERY: 15s
       WALLET_TLS_DIR: /run/secrets/wallet_tls
-    secrets: [ auth_public_key, wallet_tls ]
-    ports: [ "8081:8081", "9081:9081", "9091:9091" ] # gRPC and internal: mTLS
+    secrets: [auth_public_key, wallet_tls]
+    ports: ["8081:8081", "9081:9081", "9091:9091"] # gRPC and internal: mTLS
     depends_on:
-      wallet-migrate: { condition: service_completed_successfully }
-      nats: { condition: service_healthy }
+      wallet-migrate: {condition: service_completed_successfully}
+      nats: {condition: service_healthy}
 
   wallet-migrate:
     <<: *migrate
@@ -140,17 +143,17 @@ services:
 
   auth:
     <<: *service
-    build: { context: ., args: { SERVICE: auth, VERSION: "${VERSION:-dev}" } }
+    build: {context: ., args: {SERVICE: auth, VERSION: "${VERSION:-dev}"}}
     image: payments/auth
     environment: &auth-env
       <<: *env
       AUTH_DATABASE_URL: postgres://auth_app:auth_app@postgres:5432/auth?sslmode=disable
       AUTH_PRIVATE_KEY_FILE: /run/secrets/auth_private_key
       AUTH_TLS_DIR: /run/secrets/auth_tls
-    secrets: [ auth_private_key, auth_tls ]
-    ports: [ "8082:8082" ]
+    secrets: [auth_private_key, auth_tls]
+    ports: ["8082:8082"]
     depends_on:
-      auth-migrate: { condition: service_completed_successfully }
+      auth-migrate: {condition: service_completed_successfully}
 
   auth-migrate:
     <<: *migrate
@@ -161,7 +164,7 @@ services:
 
   transfer:
     <<: *service
-    build: { context: ., args: { SERVICE: transfer, VERSION: "${VERSION:-dev}" } }
+    build: {context: ., args: {SERVICE: transfer, VERSION: "${VERSION:-dev}"}}
     image: payments/transfer
     environment: &transfer-env
       <<: *env
@@ -171,11 +174,12 @@ services:
       TRANSFER_REDIS_URL: redis://redis:6379/0
       TRANSFER_AUTH_PUBLIC_KEY_FILE: /run/secrets/auth_public_key
       TRANSFER_TLS_DIR: /run/secrets/transfer_tls
-    secrets: [ auth_public_key, transfer_tls ]
-    ports: [ "8083:8083", "9083:9083" ]
+      TRANSFER_RISK_MAX_COUNT: ${TRANSFER_RISK_MAX_COUNT:-5} # load tests need more: make loadtest-up
+    secrets: [auth_public_key, transfer_tls]
+    ports: ["8083:8083", "9083:9083"]
     depends_on:
-      transfer-migrate: { condition: service_completed_successfully }
-      nats: { condition: service_healthy }
+      transfer-migrate: {condition: service_completed_successfully}
+      nats: {condition: service_healthy}
 
   transfer-migrate:
     <<: *migrate
@@ -188,7 +192,7 @@ services:
   # create when they start: so it starts after them.
   notification:
     <<: *service
-    build: { context: ., args: { SERVICE: notification, VERSION: "${VERSION:-dev}" } }
+    build: {context: ., args: {SERVICE: notification, VERSION: "${VERSION:-dev}"}}
     image: payments/notification
     environment: &notification-env
       <<: *env
@@ -197,12 +201,12 @@ services:
       NOTIFICATION_AUTH_URL: https://auth:9082
       NOTIFICATION_SMTP_ADDR: mailpit:1025
       NOTIFICATION_TLS_DIR: /run/secrets/notification_tls
-    secrets: [ notification_tls ]
-    ports: [ "8084:8084" ]
+    secrets: [notification_tls]
+    ports: ["8084:8084"]
     depends_on:
-      notification-migrate: { condition: service_completed_successfully }
-      wallet: { condition: service_healthy }
-      transfer: { condition: service_healthy }
+      notification-migrate: {condition: service_completed_successfully}
+      wallet: {condition: service_healthy}
+      transfer: {condition: service_healthy}
 
   notification-migrate:
     <<: *migrate
@@ -214,7 +218,7 @@ services:
   # The only one that faces the internet. 9080 is its metrics and probes port.
   gateway:
     <<: *service
-    build: { context: ., args: { SERVICE: gateway, VERSION: "${VERSION:-dev}" } }
+    build: {context: ., args: {SERVICE: gateway, VERSION: "${VERSION:-dev}"}}
     image: payments/gateway
     environment:
       <<: *env
@@ -227,13 +231,13 @@ services:
       GATEWAY_AUTH_PUBLIC_KEY_FILE: /run/secrets/auth_public_key
       GATEWAY_IP_LIMIT: ${GATEWAY_IP_LIMIT:-20}
       GATEWAY_TLS_DIR: /run/secrets/gateway_tls
-    secrets: [ auth_public_key, gateway_tls ]
-    ports: [ "8080:8080", "9080:9080" ]
+    secrets: [auth_public_key, gateway_tls]
+    ports: ["8080:8080", "9080:9080", "9088:9088"] # 9088: internal, mTLS
 
   # Webhooks. It consumes the transfer service's stream, so it starts after it.
   webhook:
     <<: *service
-    build: { context: ., args: { SERVICE: webhook, VERSION: "${VERSION:-dev}" } }
+    build: {context: ., args: {SERVICE: webhook, VERSION: "${VERSION:-dev}"}}
     image: payments/webhook
     environment: &webhook-env
       <<: *env
@@ -241,13 +245,13 @@ services:
       WEBHOOK_NATS_URL: nats://nats:4222
       WEBHOOK_AUTH_PUBLIC_KEY_FILE: /run/secrets/auth_public_key
       WEBHOOK_RETRY_SCHEDULE: ${WEBHOOK_RETRY_SCHEDULE:-} # empty: the real one
-    secrets: [ auth_public_key ]
-    ports: [ "8085:8085" ]
+    secrets: [auth_public_key]
+    ports: ["8085:8085"]
     # For receivers on this machine, outside Docker: Linux needs this line.
-    extra_hosts: [ "host.docker.internal:host-gateway" ]
+    extra_hosts: ["host.docker.internal:host-gateway"]
     depends_on:
-      webhook-migrate: { condition: service_completed_successfully }
-      transfer: { condition: service_healthy }
+      webhook-migrate: {condition: service_completed_successfully}
+      transfer: {condition: service_healthy}
 
   webhook-migrate:
     <<: *migrate
@@ -259,8 +263,8 @@ services:
 volumes:
   pgdata:
 
-    # Mounted as files under /run/secrets, never copied into an image. make keys
-    # and make certs create them.
+# Mounted as files under /run/secrets, never copied into an image. make keys
+# and make certs create them.
 secrets:
   auth_private_key:
     file: secrets/auth_ed25519.pem
