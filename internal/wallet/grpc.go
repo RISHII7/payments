@@ -219,7 +219,7 @@ func requestKey(ctx context.Context, value string, req proto.Message) (idempoten
 }
 
 // HoldServer serves the HoldService. It trusts the caller to say which user
-// it acts for: users never reach it, and in episode 21, mTLS proves who calls.
+// it acts for: users never reach it directly, and mTLS authenticates every caller.
 type HoldServer struct {
 	walletv1.UnimplementedHoldServiceServer
 	svc *Service

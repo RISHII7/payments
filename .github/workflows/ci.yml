@@ -101,8 +101,8 @@ jobs:
                   cache-from: type=gha,scope=${{ matrix.service }}
                   cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
-    # The whole system from its images, like the final demo, and episode 15's
-    # load test against it: a change that makes transfers slow fails here.
+    # Boot the full system from container images and run the k6 load test against
+    # it: a change that degrades transfer latency or reliability fails here.
     loadtest:
         needs: [test]
         runs-on: ubuntu-24.04
